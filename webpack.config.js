@@ -8,18 +8,17 @@
 const fs = require("fs");
 const path = require("path");
 const { globSync } = require("glob");
-const HtmlWebpackPlugin = require("html-webpack-plugin");
 const MiniCssExtractPlugin = require("mini-css-extract-plugin");
 const CopyWebpackPlugin = require("copy-webpack-plugin");
 
 const INCLUDE_PATTERN =
   /<include\s+src=["'](.+?)["']\s*\/?>\s*(?:<\/include>)?/gis;
 
-const processNestedHtml = (content, loaderContext, dir = null) =>
+const processNestedHtml = (content, ctx, dir) =>
   !INCLUDE_PATTERN.test(content)
     ? content
     : content.replace(INCLUDE_PATTERN, (m, src) => {
-        let filePath = path.resolve(dir || loaderContext.context, src);
+        let filePath = path.resolve(dir, src);
         if (!fs.existsSync(filePath)) {
           // Check common directory fallback (also handling legacy common-* prefix)
           const commonName = path.basename(src).replace(/^common-/, "");
@@ -41,36 +40,85 @@ const processNestedHtml = (content, loaderContext, dir = null) =>
             }
           }
         }
-        loaderContext.dependency(filePath);
+        ctx.addDependency(filePath);
         return processNestedHtml(
-          loaderContext.fs.readFileSync(filePath, "utf8"),
-          loaderContext,
+          fs.readFileSync(filePath, "utf8"),
+          ctx,
           path.dirname(filePath),
         );
       });
 
-// HTML generation
-const generateHTMLPlugins = () => {
-  const plugins = [];
+// Pages: every src/pages/**/*.html is an HTML entry. Route groups "(x)/" are
+// stripped from the output path, e.g. (admin-layout)/(main)/(dashboard)/analytics.html -> analytics.html
+const pageOutputPath = (resource) =>
+  path
+    .relative(path.resolve(__dirname, "src/pages"), resource)
+    .replace(/\([^)]+\)\/?/g, "")
+    .split(path.sep)
+    .join("/");
+
+const pageEntries = () => {
+  const entries = {};
   globSync("./src/pages/**/*.html").forEach((filePath) => {
     const rel = filePath.replace(/^(\.\/)?src\/pages\//, "");
-    const filename = rel.replace(/\([^)]+\)\/?/g, "");
-
-    plugins.push(
-      new HtmlWebpackPlugin({
-        filename,
-        template: filePath,
-        favicon: "./src/images/favicon.ico",
-        inject: "body",
-      }),
-    );
+    const name = rel.replace(/\([^)]+\)\/?/g, "").replace(/\.html$/, "");
+    entries[name] = path.resolve(__dirname, filePath);
   });
-  return plugins;
+  return entries;
+};
+
+// Page entries also emit a JS export of their own markup, which no page loads.
+// Drop it so only the shared bundle (and real inline-script chunks) ship.
+class DropPageJsPlugin {
+  apply(compiler) {
+    const { Compilation } = compiler.webpack;
+    compiler.hooks.thisCompilation.tap("DropPageJsPlugin", (compilation) => {
+      compilation.hooks.processAssets.tap(
+        {
+          name: "DropPageJsPlugin",
+          stage: Compilation.PROCESS_ASSETS_STAGE_OPTIMIZE,
+        },
+        () => {
+          for (const chunk of compilation.chunks) {
+            if (chunk.name === "bundle" || !(chunk.name in pageEntries())) {
+              continue;
+            }
+            for (const file of chunk.files) {
+              if (file.endsWith(".js")) {
+                compilation.deleteAsset(file);
+              }
+            }
+          }
+        },
+      );
+    });
+  }
+}
+
+// Expand <include>s, then add the favicon, shared stylesheet and bundle tags
+// with paths relative to the page (what html-webpack-plugin used to inject).
+const pageTemplate = (source, ctx) => {
+  const html = processNestedHtml(source, ctx, path.dirname(ctx.resource));
+  const outPath = pageOutputPath(ctx.resource);
+  const prefix = "../".repeat(outPath.split("/").length - 1);
+  return html
+    .replace(
+      /<\/head>/i,
+      `<link rel="icon" href="${prefix}favicon.ico"><link href="${prefix}style.css" rel="stylesheet"></head>`,
+    )
+    .replace(
+      /<\/body>/i,
+      `<script defer src="${prefix}bundle.js"></script></body>`,
+    );
 };
 
 module.exports = {
   mode: "development",
-  entry: "./src/js/index.js",
+  entry: {
+    bundle: { import: "./src/js/index.js", html: false },
+    ...pageEntries(),
+  },
+  experiments: { html: true },
   devServer: {
     static: [
       {
@@ -188,16 +236,18 @@ module.exports = {
       },
       {
         test: /\.html$/,
-        loader: "html-loader",
-        options: {
-          sources: false,
-          preprocessor: processNestedHtml,
-        },
+        type: "html",
       },
     ],
+    parser: {
+      html: {
+        sources: false,
+        template: pageTemplate,
+      },
+    },
   },
   plugins: [
-    ...generateHTMLPlugins(),
+    new DropPageJsPlugin(),
     new MiniCssExtractPlugin({
       filename: "style.css",
       chunkFilename: "style.css",
@@ -212,6 +262,10 @@ module.exports = {
         {
           from: "src/images",
           to: "images",
+        },
+        {
+          from: "src/images/favicon.ico",
+          to: "favicon.ico",
         },
         {
           // MapLibre GL JS v6: ESM-only build — worker must be served as a
@@ -232,7 +286,9 @@ module.exports = {
     }),
   ],
   output: {
-    filename: "bundle.js",
+    filename: "[name].js",
+    htmlFilename: (pathData) =>
+      pageOutputPath(pathData.module.resource.split("?")[0]),
     path: path.resolve(__dirname, "build"),
     clean: true,
     assetModuleFilename: "[path][name][ext]",
